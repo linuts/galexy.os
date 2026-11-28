@@ -400,7 +400,9 @@ carriers and later rights. They attach to the lane. They do not add
 an ambient socket. The DNS resolver trusts the CA bundle in the
 image. A lane does not. Who may dial, listen, or ping is a line
 in `/policy`. Milestones 110–117 have landed. SSH is the same lane.
-Milestones 120–124 are one address type, and they stay open.
+Milestones 120–124 have landed. One address type, the parse, a
+neighbor past QEMU user networking, a v6 answer from DNS-over-TLS,
+and a `net dial` rule that reads that reply.
 Milestone 125 is the resolver bundle.
 
 ## The firewall is `/policy`
@@ -553,27 +555,29 @@ v4 and v6 are one address type. A dial rule, the reply, bind,
 listen, the datagram, and the route take that type. Opcodes 1–12
 stay that path. Milestone 126 appends opcode 13 for one NTP query
 and adds no v6 opcode and no second stack. Listening stays
-a `net listen` rule. The boxes for 120–124 stay open. This plan
+a `net listen` rule. The boxes for 120–124 are checked. This plan
 does not tag `v1.0`.
 
 Milestone 120 is the type. A v4 value and a v6 value are it.
-Today's four-byte lease, resolver, and ping become that type when
-the layout changes, and `galexy-netcfg` bumps. The old version is
-refused. A v4 dial, bind, listen, and datagram keep their opcodes.
-This row sends no v6 packet.
+`galexy-netcfg` is version 3. Version 2 is refused. A v4 dial,
+bind, listen, and datagram keep their opcodes. The stack sends
+v6. A v4 body still comes back on the same type. Bare `net up`
+prints the v4 lease and the generated link-local. A second v6
+gateway prints `one gateway`.
 
 Milestone 121 is one parser. The shell and `net` call it. It
 refuses a form that can be two addresses, or a name and an
 address: a v4 octet with a leading zero, a zone id, a second
 `::`, `::ffff:192.0.2.1`, `::192.0.2.1`, `0.0.0.0`, and `::`. Two
 spellings of one unambiguous value are the same value. A refused
-form opens nothing. No packet.
+form opens nothing. An accepted v6 literal stays.
 
 Milestone 122 is the reach. Neighbor discovery finds one v6
 neighbor or one v6 gateway that is not the QEMU user path
 `10.0.2.2`. One echo goes there, on opcode 5, and a `net icmp`
-rule must name the caller. The cache stays 8. No lane. The host
-test of a solicitation does not check this box.
+rule must name the caller. The cache stays 8. No lane. The seat
+proof is a tap, not QEMU user networking, and not the host test
+of a solicitation.
 
 Milestone 123 is the lookup. Opcode 6, DNS-over-TLS on port 853,
 the pinned resolver. The reply may be a v6 value of the one type.

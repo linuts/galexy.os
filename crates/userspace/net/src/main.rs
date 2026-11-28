@@ -393,11 +393,18 @@ fn dial(
         return;
     }
     if let Some(entry) = record.find(name) {
+        // A missing dial rule sends nothing, including no lookup.
+        if entry.kind == KIND_DNS && (entry.port == 0 || !name_dial_ok(stamp, name, entry.port)) {
+            let key = entry.key;
+            audit(actor_id, name, &key, "denied");
+            reply(rx, b"access denied\n", 0);
+            return;
+        }
         let (ip, port, key) = match entry.kind {
             KIND_IPV4 => (entry_ip(entry), entry.port, entry.key),
             KIND_IPV6 => (entry_ip(entry), entry.port, entry.key),
             KIND_DNS => match lookup_dns(engine, record, name, now) {
-                Ok(ip) => (Ip::V4(ip), entry.port, entry.key),
+                Ok(ip) => (ip, entry.port, entry.key),
                 Err(why) => {
                     reply_lookup(rx, why);
                     return;
@@ -429,16 +436,7 @@ fn dial(
     }
     match lookup_dns(engine, record, host, now) {
         Ok(ip) => open_client(
-            rx,
-            engine,
-            actor_id,
-            name,
-            Ip::V4(ip),
-            port,
-            &[0; 32],
-            now,
-            true,
-            plains,
+            rx, engine, actor_id, name, ip, port, &[0; 32], now, true, plains,
         ),
         Err(why) => reply_lookup(rx, why),
     }
@@ -459,7 +457,7 @@ fn dial_passed(
         reply(rx, b"access denied\n", 0);
         return;
     }
-    let stored = find_kind(record, KIND_ADDR, ip, None);
+    let stored = find_address(record, ip);
     let port = if let Some(port) = passed_port {
         port
     } else if let Some(addr) = stored {
@@ -821,7 +819,7 @@ fn resolve(
     }
     match lookup_dns(engine, record, name, now) {
         Ok(ip) => {
-            let text = format!("{}.{}.{}.{}\n", ip[0], ip[1], ip[2], ip[3]);
+            let text = format!("{}\n", text_ip(ip));
             reply(rx, text.as_bytes(), 0);
         }
         Err(why) => reply_lookup(rx, why),
@@ -903,8 +901,8 @@ fn lookup_dns(
     record: &Record,
     name: &[u8],
     now: u64,
-) -> Result<[u8; 4], &'static str> {
-    let mut ips = [[0u8; 4]; 1];
+) -> Result<Ip, &'static str> {
+    let mut ips = [Ip::V4([0, 0, 0, 0]); 1];
     let n = lookup_addrs(engine, record, name, now, &mut ips)?;
     if n == 0 {
         Err("denied")
@@ -918,7 +916,7 @@ fn lookup_addrs(
     record: &Record,
     name: &[u8],
     now: u64,
-    out: &mut [[u8; 4]],
+    out: &mut [Ip],
 ) -> Result<usize, &'static str> {
     let Some(resolver) = record.resolver else {
         return Err("denied");
@@ -950,11 +948,7 @@ fn lookup_addrs(
     engine.tcp_release(id);
     if let Ok(n) = result {
         if n > 0 {
-            let ip = out[0];
-            log(&format!(
-                "[net] dot {}.{}.{}.{}",
-                ip[0], ip[1], ip[2], ip[3]
-            ));
+            log(&format!("[net] dot {}", text_ip(out[0])));
         }
     }
     result
@@ -1382,7 +1376,7 @@ fn dot_complete(body: &[u8]) -> bool {
     body.len() >= 2 + n && n >= 12
 }
 
-fn dot_addrs(body: &[u8], out: &mut [[u8; 4]]) -> usize {
+fn dot_addrs(body: &[u8], out: &mut [Ip]) -> usize {
     if !dot_complete(body) || out.is_empty() {
         return 0;
     }
@@ -1390,44 +1384,69 @@ fn dot_addrs(body: &[u8], out: &mut [[u8; 4]]) -> usize {
     dns_addrs(&body[2..2 + n], out)
 }
 
-fn dns_addrs(buf: &[u8], out: &mut [[u8; 4]]) -> usize {
+/// One answer from one response. An A record wins when the response
+/// has one, so a v4 answer stays a v4 address. An AAAA record is the
+/// address when that is the only answer. There is no second query.
+fn dns_addrs(buf: &[u8], out: &mut [Ip]) -> usize {
     if buf.len() < 12 || out.is_empty() {
         return 0;
     }
+    let questions = u16::from_be_bytes([buf[4], buf[5]]) as usize;
     let answers = u16::from_be_bytes([buf[6], buf[7]]) as usize;
-    let mut i = match skip_name(buf, 12) {
-        Some(at) => at,
-        None => return 0,
-    };
-    if i + 4 > buf.len() {
-        return 0;
+    let mut i = 12usize;
+    for _ in 0..questions {
+        i = match skip_name(buf, i) {
+            Some(at) => at,
+            None => return 0,
+        };
+        if i + 4 > buf.len() {
+            return 0;
+        }
+        i += 4;
     }
-    i += 4;
-    let mut n = 0usize;
+    let mut v4 = Vec::new();
+    let mut v6 = Vec::new();
     for _ in 0..answers {
         i = match skip_name(buf, i) {
             Some(at) => at,
-            None => return n,
+            None => break,
         };
         if i + 10 > buf.len() {
-            return n;
+            break;
         }
         let kind = u16::from_be_bytes([buf[i], buf[i + 1]]);
         let rdlen = u16::from_be_bytes([buf[i + 8], buf[i + 9]]) as usize;
         i += 10;
         if i + rdlen > buf.len() {
-            return n;
+            break;
         }
-        if kind == 1 && rdlen == 4 && n < out.len() {
-            let ip = [buf[i], buf[i + 1], buf[i + 2], buf[i + 3]];
-            if ip != [10, 0, 2, 2] && ip != [0, 0, 0, 0] {
-                out[n] = ip;
-                n += 1;
+        if kind == 1 && rdlen == 4 {
+            let ip = Ip::V4([buf[i], buf[i + 1], buf[i + 2], buf[i + 3]]);
+            if !matches!(ip, Ip::V4([10, 0, 2, 2]) | Ip::V4([0, 0, 0, 0])) {
+                v4.push(ip);
+            }
+        } else if kind == 28 && rdlen == 16 {
+            let mut octets = [0u8; 16];
+            octets.copy_from_slice(&buf[i..i + 16]);
+            let ip = Ip::V6(octets);
+            if !blank_ip(ip) {
+                v6.push(ip);
             }
         }
         i += rdlen;
     }
+    let chosen = if v4.is_empty() { &v6 } else { &v4 };
+    let n = chosen.len().min(out.len());
+    out[..n].copy_from_slice(&chosen[..n]);
     n
+}
+
+fn find_address(record: &Record, ip: Ip) -> Option<&galexy_netcfg::Name> {
+    record.names[..record.name_count as usize]
+        .iter()
+        .find(|entry| {
+            matches!(entry.kind, KIND_IPV4 | KIND_IPV6 | KIND_ADDR) && stored_matches(entry, ip)
+        })
 }
 
 fn skip_name(buf: &[u8], mut i: usize) -> Option<usize> {
@@ -1818,8 +1837,9 @@ fn decode_dns(rest: &[u8]) -> Option<(Ip, Option<[u8; 32]>)> {
     if rest.len() < 4 {
         return None;
     }
-    let ip = parse_any(&rest[..4])?;
-    if !ip.is_v4() {
+    // Four raw bytes are the v4 value. Text stays on the v6 arm above.
+    let ip = Ip::V4([rest[0], rest[1], rest[2], rest[3]]);
+    if blank_ip(ip) {
         return None;
     }
     let tail = &rest[4..];
@@ -1842,15 +1862,29 @@ fn take_target(rest: &[u8]) -> Option<Target<'_>> {
         }
         return Some(Target::Addr(ip));
     }
-    let name = dns_rest(rest)?;
+    let name = length_prefixed(rest)?;
     if let Some(ip) = parse_any(name) {
         if blank_ip(ip) {
             return None;
         }
-        Some(Target::Addr(ip))
-    } else {
-        Some(Target::Name(name))
+        return Some(Target::Addr(ip));
     }
+    if dns_name(name) {
+        Some(Target::Name(name))
+    } else {
+        None
+    }
+}
+
+/// The length byte and the text, with nothing after it. A v6 literal
+/// uses this shape. A DNS name does too. Four raw bytes stay an IPv4
+/// address and never come through here.
+fn length_prefixed(rest: &[u8]) -> Option<&[u8]> {
+    let name = one_name(rest)?;
+    if rest.len() != 1 + name.len() {
+        return None;
+    }
+    Some(name)
 }
 
 fn optional_key(rest: &[u8]) -> Option<Option<[u8; 32]>> {
@@ -1902,7 +1936,7 @@ fn time_query(
                 return;
             }
             let ip = match lookup_dns(engine, record, name, now) {
-                Ok(ip) => Ip::V4(ip),
+                Ok(ip) => ip,
                 Err(why) => {
                     reply_lookup(rx, why);
                     return;
@@ -2075,12 +2109,14 @@ fn ping(rx: Cap, engine: &mut Engine, record: &Record, stamp: &Stamp, rest: &[u8
         owned.as_bytes()
     } else if rest.first() == Some(&PING_LOOKUP) {
         one_name(&rest[1..]).unwrap_or(b"*")
-    } else if let Some(name) = dns_rest(rest) {
+    } else if let Some(name) = length_prefixed(rest) {
         if let Some(ip) = parse_any(name) {
             owned = text_ip(ip);
             owned.as_bytes()
-        } else {
+        } else if dns_name(name) {
             name
+        } else {
+            b"*"
         }
     } else {
         b"*"
@@ -2096,7 +2132,7 @@ fn ping(rx: Cap, engine: &mut Engine, record: &Record, stamp: &Stamp, rest: &[u8
     let dst = match take_target(rest) {
         Some(Target::Addr(ip)) => ip,
         Some(Target::Name(name)) => match lookup_dns(engine, record, name, now) {
-            Ok(ip) => Ip::V4(ip),
+            Ok(ip) => ip,
             Err(why) => {
                 reply_lookup(rx, why);
                 return;
@@ -2174,12 +2210,13 @@ fn lookup_only(rx: Cap, engine: &mut Engine, record: &Record, rest: &[u8], now: 
         reply(rx, b"bad\n", 0);
         return;
     };
-    let mut ips = [[0u8; 4]; 8];
+    let mut ips = [Ip::V4([0, 0, 0, 0]); 8];
     match lookup_addrs(engine, record, name, now, &mut ips) {
         Ok(n) => {
+            let shown = String::from_utf8_lossy(name);
             let mut text = String::new();
             for ip in &ips[..n] {
-                text.push_str(&format!("{}.{}.{}.{}\n", ip[0], ip[1], ip[2], ip[3]));
+                text.push_str(&format!("{shown} {}\n", text_ip(*ip)));
             }
             reply(rx, text.as_bytes(), 0);
         }
@@ -2325,6 +2362,7 @@ fn address_key(record: &Record, name: &[u8], ip: Ip) -> [u8; 32] {
     }
     find_kind(record, KIND_ADDR, ip, None)
         .or_else(|| find_kind(record, KIND_IPV4, ip, None))
+        .or_else(|| find_kind(record, KIND_IPV6, ip, None))
         .map(|entry| entry.key)
         .unwrap_or([0; 32])
 }

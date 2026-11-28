@@ -669,7 +669,7 @@ impl Engine {
         c.snd_una = isn;
         c.snd_nxt = isn;
         c.last_tx_ms = 0;
-        self.send_syn(id, true);
+        self.try_send_syn(id);
         Ok(id)
     }
 
@@ -791,6 +791,9 @@ impl Engine {
             let _ = self.udp_send(p.dst, p.dport, p.sport, &p.payload);
         }
         self.flush_icmp();
+        for id in 0..CONNS {
+            self.try_send_syn(id as u8);
+        }
     }
 
     fn flush_icmp(&mut self) {
@@ -1365,6 +1368,26 @@ impl Engine {
             }
             self.take_in_order(id, &rest);
         }
+    }
+
+    /// Active open waits for the next hop. A solicitation goes out until
+    /// that neighbor answers, and the SYN leaves on the next poll.
+    fn try_send_syn(&mut self, id: u8) {
+        let dst = {
+            let Some(c) = self.conns.get(id as usize) else {
+                return;
+            };
+            if c.state != TcpState::SynSent || c.snd_nxt != c.snd_una {
+                return;
+            }
+            c.dst
+        };
+        let hop = self.next_hop(dst);
+        if self.lookup(hop).is_none() && !hop.is_multicast() {
+            self.solicit(hop);
+            return;
+        }
+        self.send_syn(id, true);
     }
 
     fn send_syn(&mut self, id: u8, active: bool) {
