@@ -2116,7 +2116,13 @@ fn net_up(cwd: &Cwd, tail: &[u8]) {
         return;
     }
     if static_via(tail).is_none() {
-        write_console(b"net up <ip>/<prefix> via <gateway>\n");
+        // A line that tried `via` and did not parse is a refusal. The
+        // usage line is only for a tail that is not that shape.
+        if tail.windows(b" via ".len()).any(|w| w == b" via ") {
+            write_console(b"bad\n");
+        } else {
+            write_console(b"net up <ip>/<prefix> via <gateway>\n");
+        }
         prompt(cwd);
         return;
     }

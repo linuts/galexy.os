@@ -5,13 +5,13 @@ mod common;
 
 use common::{
     boot, boot_and_type, boot_and_type_fwd, boot_and_type_ps2, boot_and_type_rtc,
-    boot_and_type_ssh, boot_and_type_uefi, boot_and_type_usb, boot_for, boot_galfs_once,
-    boot_galfs_once_virtio, boot_liveness_until, boot_quiet_until, boot_status_terminal, boot_uefi,
-    boot_uefi_rng, boot_uefi_until, boot_with_galfs, boot_with_galfs_both_corrupt,
-    boot_with_galfs_cache, boot_with_galfs_crash, boot_with_galfs_part, boot_with_galfs_recover,
-    boot_with_galfs_torn, boot_with_galfs_virtio, boot_with_galfs_virtio_legacy, boot_with_tpm,
-    boot_xhci, image, strip_host_chrome, uart_login_serial, use_kvm, GalfsDiskCache,
-    GALFS_PART_BYTE_OFF, QEMU_EXIT_SUCCESS,
+    boot_and_type_ssh, boot_and_type_tap, boot_and_type_uefi, boot_and_type_usb, boot_for,
+    boot_galfs_once, boot_galfs_once_virtio, boot_liveness_until, boot_quiet_until,
+    boot_status_terminal, boot_uefi, boot_uefi_rng, boot_uefi_until, boot_with_galfs,
+    boot_with_galfs_both_corrupt, boot_with_galfs_cache, boot_with_galfs_crash,
+    boot_with_galfs_part, boot_with_galfs_recover, boot_with_galfs_torn, boot_with_galfs_virtio,
+    boot_with_galfs_virtio_legacy, boot_with_tpm, boot_xhci, image, strip_host_chrome,
+    uart_login_serial, use_kvm, GalfsDiskCache, GALFS_PART_BYTE_OFF, QEMU_EXIT_SUCCESS,
 };
 use std::io::{Read, Write};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -2605,6 +2605,8 @@ fn keystroke(c: char) -> (String, String) {
         '-' => "minus".to_string(),
         '=' => "equal".to_string(),
         '/' => "slash".to_string(),
+        '[' => "bracket_left".to_string(),
+        ']' => "bracket_right".to_string(),
         '@' => "shift+2".to_string(),
         '*' => "shift+8".to_string(),
         _ => panic!("no qcode for {c:?}"),
@@ -7237,6 +7239,88 @@ while time.time() < end:
     }
 }
 
+/// Forward `[fd00::1]:853` to the unprivileged resolver. Port 853 is
+/// privileged, and the guest dials that address on the tap.
+fn start_v6_dot_proxy(dest: u16) -> PortProxy {
+    let id = std::process::id();
+    let dir = std::env::temp_dir();
+    let pid_path = dir.join(format!("galexy-dot6-proxy-{id}.pid"));
+    let script = dir.join(format!("galexy-dot6-proxy-{id}.py"));
+    let src = r#"import os, socket, sys, threading, time
+dest_port, pid_path = int(sys.argv[1]), sys.argv[2]
+open(pid_path, "w").write(str(os.getpid()))
+os.chmod(pid_path, 0o644)
+s = socket.socket(socket.AF_INET6, socket.SOCK_STREAM)
+s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+s.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
+s.bind(("fd00::1", 853))
+s.listen(16)
+s.settimeout(0.5)
+
+def pump(src, dst):
+    try:
+        while True:
+            data = src.recv(16384)
+            if not data:
+                break
+            dst.sendall(data)
+    except Exception:
+        pass
+    try:
+        dst.shutdown(socket.SHUT_WR)
+    except Exception:
+        pass
+
+end = time.time() + 500
+while time.time() < end:
+    try:
+        client, _ = s.accept()
+    except socket.timeout:
+        continue
+    try:
+        upstream = socket.create_connection(("127.0.0.1", dest_port), 5)
+    except Exception:
+        client.close()
+        continue
+    threading.Thread(target=pump, args=(client, upstream), daemon=True).start()
+    threading.Thread(target=pump, args=(upstream, client), daemon=True).start()
+"#;
+    std::fs::write(&script, src).expect("write v6 dot proxy");
+    let mut child = std::process::Command::new("sudo")
+        .args([
+            "-n",
+            "python3",
+            script.to_str().expect("script path"),
+            &dest.to_string(),
+            pid_path.to_str().expect("pid path"),
+        ])
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("sudo python3 for the v6 DNS-over-TLS proxy");
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        if std::fs::read_to_string(&pid_path).is_ok() {
+            break;
+        }
+        if let Some(status) = child.try_wait().expect("proxy wait") {
+            let mut err = String::new();
+            if let Some(stderr) = child.stderr.as_mut() {
+                let _ = std::io::Read::read_to_string(stderr, &mut err);
+            }
+            panic!("v6 dot proxy exited {status}: {err}");
+        }
+        if std::time::Instant::now() > deadline {
+            panic!("v6 dot proxy did not bind");
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    PortProxy {
+        child,
+        script,
+        pid_path,
+    }
+}
+
 fn wait_local_port(port: u16) {
     let deadline = std::time::Instant::now() + Duration::from_secs(5);
     let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
@@ -9522,6 +9606,484 @@ fn ssh_tls_conn() -> Result<rustls::ClientConnection, String> {
     );
     let name = rustls::pki_types::ServerName::try_from("echo").map_err(|_| "name".to_string())?;
     rustls::ClientConnection::new(config, name).map_err(|_| "client".to_string())
+}
+
+fn dns_aaaa_response(query: &[u8], answer: [u8; 16]) -> Vec<u8> {
+    let mut msg = Vec::new();
+    let id = if query.len() >= 2 {
+        [query[0], query[1]]
+    } else {
+        [0, 1]
+    };
+    msg.extend_from_slice(&id);
+    msg.extend_from_slice(&0x8180u16.to_be_bytes());
+    msg.extend_from_slice(&1u16.to_be_bytes());
+    msg.extend_from_slice(&1u16.to_be_bytes());
+    msg.extend_from_slice(&[0, 0, 0, 0]);
+    if query.len() > 12 {
+        msg.extend_from_slice(&query[12..]);
+    } else {
+        msg.extend_from_slice(&[0, 0, 28, 0, 1]);
+    }
+    msg.extend_from_slice(&[0xc0, 0x0c]);
+    msg.extend_from_slice(&28u16.to_be_bytes());
+    msg.extend_from_slice(&1u16.to_be_bytes());
+    msg.extend_from_slice(&60u32.to_be_bytes());
+    msg.extend_from_slice(&16u16.to_be_bytes());
+    msg.extend_from_slice(&answer);
+    let mut wire = Vec::new();
+    wire.extend_from_slice(&(msg.len() as u16).to_be_bytes());
+    wire.extend_from_slice(&msg);
+    wire
+}
+
+fn host_dot_choose(
+    cert_der: Vec<u8>,
+    key_der: Vec<u8>,
+    hits: Arc<AtomicUsize>,
+    bind_ip: &'static str,
+    port: u16,
+) {
+    let config = tls_server(cert_der, key_der);
+    let listener = std::net::TcpListener::bind((bind_ip, port)).expect("bind dot");
+    listener.set_nonblocking(true).expect("dot nonblocking");
+    let v6 = [0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
+    let deadline = std::time::Instant::now() + Duration::from_secs(400);
+    while std::time::Instant::now() < deadline {
+        let Ok((mut sock, _)) = listener.accept() else {
+            std::thread::sleep(Duration::from_millis(50));
+            continue;
+        };
+        let _ = sock.set_nonblocking(false);
+        let _ = sock.set_read_timeout(Some(Duration::from_secs(8)));
+        let _ = sock.set_write_timeout(Some(Duration::from_secs(8)));
+        let mut conn = rustls::ServerConnection::new(Arc::clone(&config)).expect("tls");
+        let mut tls = rustls::Stream::new(&mut conn, &mut sock);
+        let mut len_buf = [0u8; 2];
+        if tls.read_exact(&mut len_buf).is_err() {
+            continue;
+        }
+        let n = u16::from_be_bytes(len_buf) as usize;
+        if n > 512 {
+            continue;
+        }
+        let mut query = vec![0u8; n];
+        if tls.read_exact(&mut query).is_err() {
+            continue;
+        }
+        hits.fetch_add(1, Ordering::Relaxed);
+        let answer = if query.windows(6).any(|w| w == b"v6name") {
+            dns_aaaa_response(&query, v6)
+        } else {
+            dns_a_response(&query, [172, 30, 0, 2])
+        };
+        let _ = tls.write_all(&answer);
+    }
+}
+
+fn host_dot_aaaa(cert_der: Vec<u8>, key_der: Vec<u8>, hits: Arc<AtomicUsize>, addr: [u8; 16]) {
+    let config = tls_server(cert_der, key_der);
+    let listener = std::net::TcpListener::bind(("127.0.0.1", 18854)).expect("bind v6 dot");
+    listener.set_nonblocking(true).expect("dot nonblocking");
+    let deadline = std::time::Instant::now() + Duration::from_secs(400);
+    while std::time::Instant::now() < deadline {
+        let Ok((mut sock, _)) = listener.accept() else {
+            std::thread::sleep(Duration::from_millis(50));
+            continue;
+        };
+        let _ = sock.set_nonblocking(false);
+        let _ = sock.set_read_timeout(Some(Duration::from_secs(8)));
+        let _ = sock.set_write_timeout(Some(Duration::from_secs(8)));
+        let mut conn = rustls::ServerConnection::new(Arc::clone(&config)).expect("tls");
+        let mut tls = rustls::Stream::new(&mut conn, &mut sock);
+        let mut len_buf = [0u8; 2];
+        if tls.read_exact(&mut len_buf).is_err() {
+            continue;
+        }
+        let n = u16::from_be_bytes(len_buf) as usize;
+        if n > 512 {
+            continue;
+        }
+        let mut query = vec![0u8; n];
+        if tls.read_exact(&mut query).is_err() {
+            continue;
+        }
+        hits.fetch_add(1, Ordering::Relaxed);
+        let _ = tls.write_all(&dns_aaaa_response(&query, addr));
+    }
+}
+
+fn host_echo_at(
+    bind: &'static str,
+    port: u16,
+    cert_der: Vec<u8>,
+    key_der: Vec<u8>,
+    hits: Arc<AtomicUsize>,
+) {
+    let cert = rustls::pki_types::CertificateDer::from(cert_der);
+    let key = rustls::pki_types::PrivateKeyDer::try_from(key_der).expect("key der");
+    let provider = rustls::crypto::ring::default_provider();
+    let config = Arc::new(
+        rustls::ServerConfig::builder_with_provider(provider.into())
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .expect("tls 1.3")
+            .with_no_client_auth()
+            .with_single_cert(vec![cert], key)
+            .expect("server config"),
+    );
+    let listener = std::net::TcpListener::bind((bind, port)).expect("bind echo");
+    listener.set_nonblocking(true).expect("echo nonblocking");
+    let deadline = std::time::Instant::now() + Duration::from_secs(400);
+    while std::time::Instant::now() < deadline {
+        let Ok((mut sock, _)) = listener.accept() else {
+            std::thread::sleep(Duration::from_millis(50));
+            continue;
+        };
+        hits.fetch_add(1, Ordering::Relaxed);
+        let _ = sock.set_nonblocking(false);
+        let _ = sock.set_read_timeout(Some(Duration::from_secs(8)));
+        let _ = sock.set_write_timeout(Some(Duration::from_secs(8)));
+        let mut conn = rustls::ServerConnection::new(Arc::clone(&config)).expect("tls");
+        {
+            let mut tls = rustls::Stream::new(&mut conn, &mut sock);
+            let _ = tls.write_all(b"lane ok");
+        }
+        conn.send_close_notify();
+        while conn.wants_write() {
+            let _ = conn.write_tls(&mut sock);
+        }
+        let _ = sock.shutdown(std::net::Shutdown::Both);
+    }
+}
+
+fn prepare_v6_tap(ifname: &str) {
+    let _ = std::process::Command::new("sudo")
+        .args(["ip", "link", "del", ifname])
+        .status();
+    let add = std::process::Command::new("sudo")
+        .args(["ip", "tuntap", "add", "mode", "tap", "name", ifname])
+        .status()
+        .expect("ip tuntap");
+    assert!(add.success(), "could not create tap {ifname}");
+    let up = std::process::Command::new("sudo")
+        .args(["ip", "link", "set", ifname, "up"])
+        .status()
+        .expect("ip link");
+    assert!(up.success(), "tap {ifname} did not come up");
+    let _ = std::process::Command::new("sudo")
+        .args([
+            "sysctl",
+            "-w",
+            &format!("net.ipv6.conf.{ifname}.accept_dad=0"),
+        ])
+        .status();
+    let addr = std::process::Command::new("sudo")
+        .args([
+            "ip",
+            "-6",
+            "addr",
+            "replace",
+            "fd00::1/64",
+            "dev",
+            ifname,
+            "nodad",
+        ])
+        .status()
+        .expect("ip addr");
+    assert!(addr.success(), "fd00::1 was not assigned on {ifname}");
+    let _ = std::process::Command::new("sudo")
+        .args(["ethtool", "-K", ifname, "tx", "off", "rx", "off"])
+        .status();
+}
+
+fn login_lines() -> Vec<(String, String)> {
+    with_login(&[])
+        .into_iter()
+        .map(|(code, echo)| (code.to_string(), echo.to_string()))
+        .collect()
+}
+
+/// A v4 body still comes back, and a v6 address is the same `net up`.
+#[test]
+fn milestone_120_v4_body_same_type() {
+    let (cert_der, key_der, pin) = host_echo_cert();
+    let server = std::thread::spawn(move || {
+        host_echo_at(
+            "0.0.0.0",
+            4586,
+            cert_der,
+            key_der,
+            Arc::new(AtomicUsize::new(0)),
+        )
+    });
+    let save_pin = format!("echo {pin} > k");
+    let mut owned = login_lines();
+    owned.extend(type_line("net up", "10.0.2.15/24 via 10.0.2.2"));
+    owned.extend(type_line(save_pin.as_str(), "owner@galexy>"));
+    owned.extend(type_line("net allow echo 10.0.2.2:4586 k", "ok"));
+    owned.extend(type_line("sec net dial echo:4586 fetch", "ok"));
+    owned.extend(type_line("fetch echo", "lane ok"));
+    owned.extend(type_line("net up fe80::1/64 via fe80::1", "one gateway"));
+    let keys: Vec<(&str, &str)> = owned
+        .iter()
+        .map(|(code, echo)| (code.as_str(), echo.as_str()))
+        .collect();
+    let serial = boot_and_type(
+        &image("galexy-os"),
+        &keys,
+        "[boot] main loop ready",
+        "one gateway",
+        Duration::from_millis(30),
+        Duration::from_secs(240),
+    );
+    drop(server);
+    let visible = strip_host_chrome(&serial);
+    assert!(
+        !serial.contains("[PANIC]"),
+        "kernel panicked; serial:\n{serial}"
+    );
+    assert!(
+        visible.contains("lane ok"),
+        "the v4 dial did not return a body; serial:\n{visible}"
+    );
+    assert!(
+        visible.contains("10.0.2.15/24 via 10.0.2.2"),
+        "the v4 lease was missing; serial:\n{visible}"
+    );
+    assert!(
+        visible.contains("fe80::5054:ff:fe12:3456/64"),
+        "the v6 address was not the same command; serial:\n{visible}"
+    );
+    assert!(
+        visible.contains("one gateway"),
+        "a second v6 gateway was installed; serial:\n{visible}"
+    );
+    std::fs::write("/tmp/milestone-120-seat.txt", &visible).ok();
+}
+
+/// A refused form prints `bad` and does not learn an address.
+#[test]
+fn milestone_121_refused_form_sends_nothing() {
+    let mut owned = login_lines();
+    owned.extend(type_line("net up 010.0.2.15/24 via 10.0.2.2", "bad"));
+    owned.extend(type_line("net up ::ffff:192.0.2.1/64 via fe80::1", "bad"));
+    owned.extend(type_line("net up ::/64 via fe80::1", "bad"));
+    owned.extend(type_line(
+        "net up fe80::1/64 via fe80::1",
+        "fe80::1/64 via fe80::1",
+    ));
+    let keys: Vec<(&str, &str)> = owned
+        .iter()
+        .map(|(code, echo)| (code.as_str(), echo.as_str()))
+        .collect();
+    let serial = boot_and_type(
+        &image("galexy-os"),
+        &keys,
+        "[boot] main loop ready",
+        "fe80::1/64 via fe80::1",
+        Duration::from_millis(30),
+        Duration::from_secs(180),
+    );
+    let visible = strip_host_chrome(&serial);
+    assert!(
+        !serial.contains("[PANIC]"),
+        "kernel panicked; serial:\n{serial}"
+    );
+    assert!(
+        !visible.contains("\n10.0.2.15"),
+        "a refused form learned an address; serial:\n{visible}"
+    );
+    assert!(
+        !serial.contains("[net] udp"),
+        "a refused form sent a packet; serial:\n{serial}"
+    );
+    assert!(
+        visible.contains("fe80::1/64 via fe80::1"),
+        "an accepted v6 literal was refused; serial:\n{visible}"
+    );
+    std::fs::write("/tmp/milestone-121-seat.txt", &visible).ok();
+}
+
+/// One echo to a neighbor that is not QEMU user networking.
+#[test]
+fn milestone_122_neighbor_past_qemu() {
+    prepare_v6_tap("galexy122");
+    let mut owned = login_lines();
+    owned.extend(type_line(
+        "net up fd00::2/64 via fd00::1",
+        "fd00::2/64 via fd00::1",
+    ));
+    owned.extend(type_line("ping fd00::1", "access denied"));
+    owned.extend(type_line("sec net icmp fd00::1 ping", "ok"));
+    owned.extend(type_line("ping fd00::1", "reply from fd00::1"));
+    let keys: Vec<(&str, &str)> = owned
+        .iter()
+        .map(|(code, echo)| (code.as_str(), echo.as_str()))
+        .collect();
+    let serial = boot_and_type_tap(
+        &image("galexy-os"),
+        &keys,
+        "[boot] main loop ready",
+        "reply from fd00::1",
+        Duration::from_millis(30),
+        Duration::from_secs(240),
+        "galexy122",
+    );
+    let visible = strip_host_chrome(&serial);
+    assert!(
+        !serial.contains("[PANIC]"),
+        "kernel panicked; serial:\n{serial}"
+    );
+    assert!(
+        visible.contains("access denied"),
+        "a missing rule sent the echo; serial:\n{visible}"
+    );
+    assert!(
+        visible.contains("reply from fd00::1"),
+        "the neighbor did not answer; serial:\n{visible}"
+    );
+    assert!(
+        !visible.contains("10.0.2.2"),
+        "the peer was the QEMU user path; serial:\n{visible}"
+    );
+    std::fs::write("/tmp/milestone-122-seat.txt", &visible).ok();
+}
+
+/// One TLS query can return a v6 address. A v4 answer still works.
+#[test]
+fn milestone_123_name_returns_v6() {
+    let (cert_der, key_der) = listener_identity();
+    let hits = Arc::new(AtomicUsize::new(0));
+    let hits_bg = Arc::clone(&hits);
+    let dot = std::thread::spawn(move || {
+        host_dot_choose(cert_der, key_der, hits_bg, "127.0.0.1", 18_853)
+    });
+    wait_local_port(18_853);
+    let _proxy = start_dot_proxy(853, 18_853);
+    let mut owned = login_lines();
+    owned.extend(type_line("net up", "10.0.2.15/24 via 10.0.2.2"));
+    owned.extend(type_line("connect --putkey", "wrote"));
+    owned.extend(type_line("net dns 172.30.0.2 /k", "ok"));
+    owned.extend(type_line("net resolve google.com", "172.30.0.2"));
+    owned.extend(type_line("net resolve v6name", "2001:db8::1"));
+    let keys: Vec<(&str, &str)> = owned
+        .iter()
+        .map(|(code, echo)| (code.as_str(), echo.as_str()))
+        .collect();
+    let serial = boot_and_type(
+        &image("galexy-os"),
+        &keys,
+        "[boot] main loop ready",
+        "2001:db8::1",
+        Duration::from_millis(30),
+        Duration::from_secs(240),
+    );
+    drop(dot);
+    let pin = listener_pin();
+    let mut hex = String::new();
+    for byte in pin {
+        hex.push_str(&format!("{byte:02x}"));
+    }
+    let visible = strip_host_chrome(&serial);
+    assert!(
+        !serial.contains("[PANIC]"),
+        "kernel panicked; serial:\n{serial}"
+    );
+    assert!(
+        visible.contains("172.30.0.2"),
+        "a v4 answer did not come back; serial:\n{visible}"
+    );
+    assert!(
+        visible.contains("2001:db8::1"),
+        "the v6 answer was missing; serial:\n{visible}"
+    );
+    assert!(
+        !serial.contains(&hex),
+        "serial carried the resolver key; serial:\n{serial}"
+    );
+    assert!(
+        !serial.contains("udp/53") && !serial.contains("port 53"),
+        "plaintext DNS showed up; serial:\n{serial}"
+    );
+    assert!(
+        hits.load(Ordering::Relaxed) >= 2,
+        "the two lookups were not two TLS queries"
+    );
+    std::fs::write("/tmp/milestone-123-seat.txt", &visible).ok();
+}
+
+/// A dial rule reads a body from a v6 answer, and from a v6 address.
+#[test]
+fn milestone_124_dial_reads_v6_body() {
+    let _ = std::process::Command::new("sudo")
+        .args(["ip", "link", "del", "galexy122"])
+        .status();
+    prepare_v6_tap("galexy124");
+    let (cert_der, key_der, pin) = host_echo_cert();
+    let hits = Arc::new(AtomicUsize::new(0));
+    let echo_hits = Arc::clone(&hits);
+    let dot_cert = cert_der.clone();
+    let dot_key = key_der.clone();
+    let echo =
+        std::thread::spawn(move || host_echo_at("fd00::1", 4582, cert_der, key_der, echo_hits));
+    let dot = std::thread::spawn(move || {
+        host_dot_aaaa(
+            dot_cert,
+            dot_key,
+            Arc::new(AtomicUsize::new(0)),
+            [0xfd, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1],
+        )
+    });
+    wait_local_port(18_854);
+    let _proxy = start_v6_dot_proxy(18_854);
+    let save_pin = format!("echo {pin} > k");
+    let mut owned = login_lines();
+    owned.extend(type_line(
+        "net up fd00::2/64 via fd00::1",
+        "fd00::2/64 via fd00::1",
+    ));
+    owned.extend(type_line(save_pin.as_str(), "owner@galexy>"));
+    owned.extend(type_line("net dns fd00::1 k", "ok"));
+    owned.extend(type_line("net allow v6name dns:4582 k", "ok"));
+    owned.extend(type_line("fetch v6name", "access denied"));
+    owned.extend(type_line("sec net dial v6name:4582 fetch", "ok"));
+    owned.extend(type_line("fetch v6name", "lane ok"));
+    owned.extend(type_line("net allow peer [fd00::1]:4582 k", "ok"));
+    owned.extend(type_line("fetch [fd00::1]:4582", "access denied"));
+    owned.extend(type_line("sec net dial [fd00::1]:4582 fetch", "ok"));
+    owned.extend(type_line("fetch [fd00::1]:4582", "lane ok"));
+    owned.extend(type_line("net listen 9", "access denied"));
+    let keys: Vec<(&str, &str)> = owned
+        .iter()
+        .map(|(code, echo)| (code.as_str(), echo.as_str()))
+        .collect();
+    let serial = boot_and_type_tap(
+        &image("galexy-os"),
+        &keys,
+        "[boot] main loop ready",
+        "access denied",
+        Duration::from_millis(30),
+        Duration::from_secs(300),
+        "galexy124",
+    );
+    drop(echo);
+    drop(dot);
+    let visible = strip_host_chrome(&serial);
+    assert!(
+        !serial.contains("[PANIC]"),
+        "kernel panicked; serial:\n{serial}"
+    );
+    assert!(
+        visible.contains("lane ok"),
+        "the v6 dial did not return a body; serial:\n{visible}"
+    );
+    assert_eq!(
+        hits.load(Ordering::Relaxed),
+        2,
+        "a refused dial or a listen still handshook; hits {}; serial:\n{visible}",
+        hits.load(Ordering::Relaxed)
+    );
+    std::fs::write("/tmp/milestone-124-seat.txt", &visible).ok();
 }
 
 fn serial_uptime_secs(serial: &str) -> u64 {

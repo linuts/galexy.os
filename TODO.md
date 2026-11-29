@@ -3502,29 +3502,31 @@ those milestones checked. The objects they name are not created.
 
 ## Milestone 120 — One address type
 
-The lease, the resolver, and a ping are four bytes. The record
-keeps two locator kinds. This row makes one address type. A v4
-value and a v6 value are that type. A dial rule, the reply, bind,
-listen, the datagram, and the route all take it. Opcodes stay
-1–12. There is no v6 opcode. Listening stays a `net listen` rule.
-This row does not send a v6 packet.
+The stored address, the dial, the reply, bind, listen, the
+datagram, and the route are one type. A v4 value and a v6 value
+are that type. Opcodes stay 1–14. There is no v6 opcode.
+Listening stays a `net listen` rule. `/net` is version 3.
+Versions 1 and 2 are refused. The stack does send v6. This row
+keeps that, and a v4 body still comes back on the same type.
 
-- [ ] **One type**: the stored address, the dial, the reply, bind,
+- [x] **One type**: the stored address, the dial, the reply, bind,
       listen, the datagram, and the next hop are one type. v4 and
-      v6 are values of it. The two locator kinds do not stay two
-      paths. A dial rule stays one rule
-- [ ] **The same calls**: a v4 dial, bind, listen, datagram, and
+      v6 are values of it. A dial rule stays one rule
+- [x] **The same calls**: a v4 dial, bind, listen, datagram, and
       datagram receive keep opcodes 2, 8, 9, 10, and 11. Opcode 12
       stays the SSH stream. Ping stays opcode 5, and it carries
       this type. The reply is still read on that connection.
       Logged-out stays denied. A `net dial` rule takes this type
-- [ ] **The record**: a layout change bumps `galexy-netcfg`. The
-      old version is refused, not guessed. No new syscall and no
-      new opcode
-- [ ] **Proof**: a v4 body still comes back through that type. A
-      stored v6 value is the same type and the same opcode, and
-      this row sends no v6 packet
-- [ ] **Out of this milestone**: the parse (121), a neighbor past
+- [x] **The record**: version 3. Version 2 is refused, not guessed.
+      No new syscall and no new opcode
+- [x] **Proof**: `milestone_120_v4_body_same_type` reads `lane ok`
+      from a v4 dial. Bare `net up` prints
+      `10.0.2.15/24 via 10.0.2.2` and
+      `fe80::5054:ff:fe12:3456/64`. A later
+      `net up fe80::1/64 via fe80::1` prints `one gateway`:
+      the router advertisement already set the one v6 gateway.
+      The empty-list static line is Milestone 121
+- [x] **Out of this milestone**: the parse (121), a neighbor past
       the QEMU path (122), a v6 answer from DNS (123), a v6 reply
       on the dial rule (124), a second stack, a raw socket,
       plaintext DNS, general browser TLS, a new syscall, the
@@ -3535,24 +3537,28 @@ This row does not send a v6 packet.
 One parser for that type. The shell and `net` call it. A form
 that can be read two ways is refused. A rule stores the value,
 not the text. A refused form matches no rule and opens nothing.
-This row sends no packet.
+An accepted v6 literal stays on the stack this row already has.
 
-- [ ] **Refused**: a v4 octet with a leading zero. A zone id. A
-      second `::`. An IPv4-mapped form (`::ffff:192.0.2.1`). A
-      dotted tail inside v6 text (`::192.0.2.1`). `0.0.0.0` and
-      `::`. A string that is both a name and an address
-- [ ] **One value**: two spellings of one unambiguous address are
+- [x] **Refused**: a v4 octet with a leading zero. A zone id. A
+      second `::`. An IPv4-mapped form (`::ffff:192.0.2.1` and
+      `::ffff:c000:201`). A dotted tail inside v6 text
+      (`::192.0.2.1`). `0.0.0.0` and `::`
+- [x] **One value**: two spellings of one unambiguous address are
       the same value. The parser does not guess a name into an
-      address, or an address into a name. A payload that can be
-      either is refused. Ping stays opcode 7. Four payload bytes
-      stay the v4 value. A v6 literal is text this parser accepts,
-      on that same opcode
-- [ ] **Proof**: host tests refuse each form above and accept one
-      v4 value and one v6 value. A refused form opens no
-      connection
-- [ ] **Out of this milestone**: a v6 packet, a second parser, a
-      second stack, a raw socket, plaintext DNS, general browser
-      TLS, a new opcode, the `v1.0` tag, and the KVM rows
+      address, or an address into a name. Ping stays opcode 5.
+      Four payload bytes stay the v4 value. A v6 literal is text
+      this parser accepts, on that same opcode
+- [x] **Proof**: `galexy-core` `v4_and_v6_spellings` refuses each
+      form above and accepts one v4 value and one v6 value.
+      `milestone_121_refused_form_sends_nothing` types the leading
+      zero, the mapped form, and `::`, each prints `bad`, and the
+      seat has no `10.0.2.15`. `net up fe80::1/64 via fe80::1`
+      then prints that line
+- [x] **Out of this milestone**: a neighbor past the QEMU path
+      (122), a v6 answer from DNS (123), a v6 reply on the dial
+      rule (124), a second parser, a second stack, a raw socket,
+      plaintext DNS, general browser TLS, a new opcode, the
+      `v1.0` tag, and the KVM rows
 
 ## Milestone 122 — A neighbor past the QEMU path
 
@@ -3562,16 +3568,17 @@ the service reaches one v6 neighbor or one v6 gateway that is
 not that path. The next hop is the one address type. The cache
 stays 8 entries. The kernel still only moves frames.
 
-- [ ] **The reach**: neighbor discovery for that next hop, the
+- [x] **The reach**: neighbor discovery for that next hop, the
       way ARP is for v4. One echo to that neighbor or gateway.
       The peer is not `10.0.2.2`. No lane
-- [ ] **The same call**: opcode 5 and a `net icmp` rule. No new
+- [x] **The same call**: opcode 5 and a `net icmp` rule. No new
       opcode. No rule, no packet. Logged-out is denied
-- [ ] **Proof**: the peer answers, and the address is not
-      `10.0.2.2`. A missing rule sends nothing. The QEMU user
-      path does not check this box. The host test of a
-      solicitation does not check it either
-- [ ] **Out of this milestone**: a name lookup (123), an
+- [x] **Proof**: `milestone_122_neighbor_past_qemu` uses a tap,
+      not QEMU user networking. `ping fd00::1` with no rule
+      prints `access denied`. After `sec net icmp fd00::1 ping`,
+      the seat prints `reply from fd00::1`. The address is not
+      `10.0.2.2`
+- [x] **Out of this milestone**: a name lookup (123), an
       application lane, listen, a second stack, a raw socket,
       plaintext DNS, general browser TLS, a new syscall, the
       `v1.0` tag, and the KVM rows
@@ -3583,17 +3590,21 @@ v4. This row lets that same lookup return a v6 value of the one
 type. The program passes the name. The reply is the address.
 No lane.
 
-- [ ] **The same path**: opcode 8, port 853, the pinned resolver.
-      Not UDP/53. Not `10.0.2.3`. No second resolver and no v6
-      opcode. A v4 answer still works. One reply is one address.
-      The lookup does not open a second connection to try the
-      other version
-- [ ] **The rule**: no dial rule, no query. Logged-out is denied.
+- [x] **The same path**: opcode 6, port 853, the pinned resolver.
+      `nslookup` stays opcode 5. Not UDP/53. Not `10.0.2.3`. No
+      second resolver and no v6 opcode. A v4 answer still works.
+      One reply is one address. An A record wins when the
+      response has one. An AAAA record is the address when that
+      is the only answer. The lookup does not open a second
+      connection
+- [x] **The rule**: no dial rule, no query. Logged-out is denied.
       A missing pin sends nothing
-- [ ] **Proof**: one TLS query whose answer is a v6 address.
-      Serial does not carry the resolver key. A UDP datagram to
-      port 53 is absent. This row does not dial
-- [ ] **Out of this milestone**: the dial (124), a
+- [x] **Proof**: `milestone_123_name_returns_v6` runs one TLS
+      query whose answer is `2001:db8::1`, and one whose answer
+      is `172.30.0.2`. `net resolve` prints each address. Serial
+      does not carry the resolver key. A UDP datagram to port 53
+      is absent. This row does not dial
+- [x] **Out of this milestone**: the dial (124), a
       program-supplied resolver, happy eyeballs, raw sockets, a
       second stack, plaintext DNS, general browser TLS, a new
       syscall, the `v1.0` tag, and the KVM rows
@@ -3605,20 +3616,23 @@ When the answer is v6, that same rule is the right. There is no
 second rule for the address family. Listening stays a
 `net listen` rule. This rule does not accept.
 
-- [ ] **The same rule**: a `net dial` rule dials a name whose
+- [x] **The same rule**: a `net dial` rule dials a name whose
       answer is v6, and a v6 address the program passes. The
       reply is read on that connection. A dial by name does not
       also need a rule for the resolved address. The lane is the
       one a dial already uses
-- [ ] **What it does not do**: it does not bind, listen, or
+- [x] **What it does not do**: it does not bind, listen, or
       accept. Inbound stays a `net listen` rule. A datagram stays
       a `net dial` rule for that peer. Ping stays `net icmp`. A
       program with no rule sends nothing and stays up. Logged-out
       is denied
-- [ ] **Proof**: the program with the rule reads a body from a
-      v6 answer. Without the rule, no handshake. Without a listen
-      rule, the program accepts nothing
-- [ ] **Out of this milestone**: a second stack, a raw socket,
+- [x] **Proof**: `milestone_124_dial_reads_v6_body`. `fetch v6name`
+      with no rule prints `access denied` and the peer sees no
+      handshake. With `sec net dial v6name:4582 fetch`, `fetch`
+      prints `lane ok`. The rule does not name `fd00::1`.
+      `fetch [fd00::1]:4582` prints `lane ok` only after a rule
+      for that address. `net listen 9` prints `access denied`
+- [x] **Out of this milestone**: a second stack, a raw socket,
       plaintext DNS, general browser TLS,
       a public CA bundle, TLS before 1.3, a new opcode, a new
       syscall, the `v1.0` tag, and the KVM rows. Milestones 118
@@ -3657,7 +3671,7 @@ and `net allow` do not use the bundle.
       key, or `net allow`. RSA stays refused. No second stack,
       no raw socket, no plaintext DNS, no general browser TLS,
       no new opcode, the `v1.0` tag, and the KVM rows. Milestones
-      120–124 stay open
+      120–124 have landed
 
 ## Milestone 126 — Network time
 

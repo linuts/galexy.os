@@ -154,7 +154,7 @@ fn apply_accel(cmd: &mut Command) {
 pub use runner::use_kvm;
 
 fn qemu_command(img_path: &str, serial_path: &Path) -> Command {
-    qemu_command_opts(img_path, serial_path, "q35", true, true, 2, None)
+    qemu_command_opts(img_path, serial_path, "q35", true, true, 2, None, true)
 }
 
 /// `machine` is `q35` (default) or `pc` (legacy IDE). `virtio_kbd` attaches
@@ -167,6 +167,7 @@ fn qemu_command_opts(
     kernel_log: bool,
     smp: u8,
     hostfwd: Option<(u16, u16)>,
+    user_net: bool,
 ) -> Command {
     let mut cmd = Command::new("qemu-system-x86_64");
     cmd.arg("-M")
@@ -196,10 +197,21 @@ fn qemu_command_opts(
     if kernel_log {
         runner::enable_kernel_log(&mut cmd);
     }
-    if machine == "q35" {
+    if machine == "q35" && user_net {
         attach_user_net_port(&mut cmd, hostfwd);
     }
     cmd
+}
+
+/// Virtio-net on a host tap. Not QEMU user networking: the guest's
+/// neighbor is the host address on that tap, not `10.0.2.2`.
+pub fn attach_tap_net(cmd: &mut Command, ifname: &str) {
+    cmd.arg("-netdev")
+        .arg(format!(
+            "tap,id=net0,ifname={ifname},script=no,downscript=no,vnet_hdr=off"
+        ))
+        .arg("-device")
+        .arg("virtio-net-pci,netdev=net0,disable-legacy=on,mac=52:54:00:12:34:56");
 }
 
 /// Virtio-net 1.x on QEMU user networking. Guest `10.0.2.15`, gateway
@@ -707,7 +719,16 @@ pub fn boot(image: &Image) -> (Option<i32>, String) {
 /// Like [`boot`], with `-smp N`. The rest of the suite stays at 2.
 pub fn boot_smp(image: &Image, smp: u8) -> (Option<i32>, String) {
     let serial_path = serial_log_path(&format!("{}-smp{}", image.name, smp));
-    let cmd = qemu_command_opts(&image.bios, &serial_path, "q35", true, true, smp, None);
+    let cmd = qemu_command_opts(
+        &image.bios,
+        &serial_path,
+        "q35",
+        true,
+        true,
+        smp,
+        None,
+        true,
+    );
     run_qemu(cmd, &serial_path, TEST_TIMEOUT)
 }
 
@@ -1061,7 +1082,7 @@ pub fn boot_liveness_until(
 /// does not, so COM1 is the console mirror only.
 pub fn boot_quiet_until(image: &Image, timeout: Duration, ready: impl Fn(&str) -> bool) -> String {
     let serial_path = serial_log_path(&format!("{}-quiet", image.name));
-    let child = qemu_command_opts(&image.bios, &serial_path, "q35", true, false, 2, None)
+    let child = qemu_command_opts(&image.bios, &serial_path, "q35", true, false, 2, None, true)
         .spawn()
         .expect("failed to launch qemu-system-x86_64");
     run_until(child, &serial_path, timeout, &ready)
@@ -1466,6 +1487,7 @@ pub fn boot_and_type_fwd(
         true,
         2,
         Some((port, port)),
+        true,
     );
     boot_and_type_cmd(
         cmd,
@@ -1492,7 +1514,7 @@ pub fn boot_and_type_rtc(
     rtc: &str,
 ) -> String {
     let serial_path = serial_log_path("typing-rtc");
-    let mut cmd = qemu_command_opts(&image.bios, &serial_path, "q35", true, true, 2, None);
+    let mut cmd = qemu_command_opts(&image.bios, &serial_path, "q35", true, true, 2, None, true);
     cmd.arg("-rtc").arg(rtc);
     boot_and_type_cmd(
         cmd,
@@ -1526,7 +1548,32 @@ pub fn boot_and_type_ssh(
         true,
         2,
         Some((host_port, guest_port)),
+        true,
     );
+    boot_and_type_cmd(
+        cmd,
+        &serial_path,
+        sync_pairs,
+        ready_marker,
+        final_marker,
+        key_delay,
+        timeout,
+    )
+}
+
+/// Like [`boot_and_type`], on a host tap instead of QEMU user networking.
+pub fn boot_and_type_tap(
+    image: &Image,
+    sync_pairs: &[(&str, &str)],
+    ready_marker: &str,
+    final_marker: &str,
+    key_delay: Duration,
+    timeout: Duration,
+    ifname: &str,
+) -> String {
+    let serial_path = serial_log_path("typing-tap");
+    let mut cmd = qemu_command_opts(&image.bios, &serial_path, "q35", true, true, 2, None, false);
+    attach_tap_net(&mut cmd, ifname);
     boot_and_type_cmd(
         cmd,
         &serial_path,
@@ -1619,7 +1666,16 @@ fn boot_and_type_on(
     timeout: Duration,
 ) -> String {
     let serial_path = serial_log_path("typing");
-    let mut cmd = qemu_command_opts(&img_path, &serial_path, "q35", virtio_kbd, true, 2, None);
+    let mut cmd = qemu_command_opts(
+        &img_path,
+        &serial_path,
+        "q35",
+        virtio_kbd,
+        true,
+        2,
+        None,
+        true,
+    );
     if uefi {
         const OVMF_FD_DEFAULT: &str = "/usr/share/ovmf/x64/OVMF.4m.fd";
         let ovmf_fd = std::env::var("OVMF_FD").unwrap_or_else(|_| OVMF_FD_DEFAULT.into());
@@ -1659,6 +1715,7 @@ pub fn boot_and_type_usb(
         true,
         2,
         None,
+        true,
     );
     attach_xhci(&mut cmd);
     boot_and_type_cmd(
